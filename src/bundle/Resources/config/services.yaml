@@ -28,6 +28,7 @@ services:
 
     Ibexa\DoctrineSchema\Builder\SchemaBuilder:
         arguments:
+            $eventDispatcher: '@event_dispatcher'
             $defaultTableOptions: '%ibexa.schema.default_table_options%'
 
     Doctrine\Common\EventManager: ~
