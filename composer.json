@@ -19,10 +19,10 @@
     "require-dev": {
         "doctrine/deprecations": "^1.1.5",
         "ibexa/code-style": "~2.3.1",
-        "ibexa/core": "~6.0.x-dev",
-        "ibexa/doctrine-migrations": "~6.0.x-dev",
+        "ibexa/core": "~6.0.0",
+        "ibexa/doctrine-migrations": "~6.0.0",
         "ibexa/phpstan": "~6.0.x-dev",
-        "ibexa/rector": "~6.0.x-dev",
+        "ibexa/rector": "~6.0.0",
         "phpstan/phpstan": "^2.0",
         "phpstan/phpstan-phpunit": "^2.0",
         "phpstan/phpstan-symfony": "^2.0",
