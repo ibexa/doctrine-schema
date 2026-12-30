@@ -17,14 +17,18 @@ use Doctrine\DBAL\Types\StringType;
 use Ibexa\Contracts\DoctrineSchema\Builder\SchemaBuilderInterface;
 use Ibexa\Contracts\DoctrineSchema\Validator\Constraints\SchemaColumn;
 use Ibexa\Contracts\DoctrineSchema\Validator\Constraints\SchemaTable;
+use Symfony\Component\Validator\Constraint;
 use Symfony\Component\Validator\Constraints\Length;
 use Symfony\Component\Validator\Constraints\Range;
 use Symfony\Component\Validator\Exception\MappingException;
 use Symfony\Component\Validator\Mapping\AutoMappingStrategy;
 use Symfony\Component\Validator\Mapping\ClassMetadata;
 use Symfony\Component\Validator\Mapping\GenericMetadata;
+use Symfony\Component\Validator\Mapping\GetterMetadata;
 use Symfony\Component\Validator\Mapping\Loader\AutoMappingTrait;
 use Symfony\Component\Validator\Mapping\Loader\LoaderInterface;
+use Symfony\Component\Validator\Mapping\PropertyMetadata;
+use Symfony\Component\Validator\Mapping\PropertyMetadataInterface;
 
 /**
  * Turns the schema columns mapped with {@see SchemaColumn} and {@see SchemaTable} into validation constraints.
@@ -35,10 +39,13 @@ final class SchemaLoader implements LoaderInterface
 {
     use AutoMappingTrait;
 
+    /**
+     * The unsigned columns share the maximums, as PostgreSQL has no unsigned types.
+     */
     private const array INTEGER_RANGES = [
-        SmallIntType::class => [[-32768, 32767], [0, 65535]],
-        IntegerType::class => [[-2147483648, 2147483647], [0, 4294967295]],
-        BigIntType::class => [[null, null], [0, null]],
+        SmallIntType::class => [-32768, 32767],
+        IntegerType::class => [-2147483648, 2147483647],
+        BigIntType::class => [null, null],
     ];
 
     private ?Schema $schema = null;
@@ -50,22 +57,93 @@ final class SchemaLoader implements LoaderInterface
 
     public function loadClassMetadata(ClassMetadata $metadata): bool
     {
-        $tableName = $this->getMappedTableName($metadata);
-        $isClassAutoMapped = $tableName !== null
-            && $this->isAutoMappingEnabledForClass($metadata, $this->classValidatorRegexp);
+        $tableName = $this->findTableName($metadata);
+        $loaded = $this->loadMarkedColumns($metadata, $tableName);
 
+        if ($tableName === null) {
+            return $loaded;
+        }
+
+        return $this->loadAutoMappedColumns($metadata, $tableName) || $loaded;
+    }
+
+    private function loadMarkedColumns(
+        ClassMetadata $metadata,
+        ?string $tableName
+    ): bool {
         $loaded = false;
-        foreach ($this->getPropertyNames($metadata, $tableName !== null) as $propertyName) {
-            $column = $this->resolveColumn($metadata, $propertyName, $tableName, $isClassAutoMapped);
-            if ($column !== null) {
-                $loaded = $this->addColumnConstraints($metadata, $propertyName, $column[0], $column[1]) || $loaded;
+        foreach ($metadata->getConstrainedProperties() as $propertyName) {
+            foreach ($metadata->getPropertyMetadata($propertyName) as $memberMetadata) {
+                $marker = $this->findMarker($memberMetadata);
+                if ($marker === null) {
+                    continue;
+                }
+
+                $constraint = $this->constrainToColumn(
+                    $memberMetadata->getConstraints(),
+                    $this->getColumn(
+                        $metadata->getClassName(),
+                        $propertyName,
+                        $marker->table ?? $tableName,
+                        $marker->column ?? self::toColumnName($propertyName)
+                    ),
+                    $marker->groups ?? [Constraint::DEFAULT_GROUP]
+                );
+                if ($constraint !== null && $memberMetadata instanceof GetterMetadata) {
+                    $metadata->addGetterMethodConstraint($propertyName, $memberMetadata->getName(), $constraint);
+                } elseif ($constraint !== null) {
+                    $metadata->addPropertyConstraint($propertyName, $constraint);
+                }
+
+                $loaded = true;
             }
         }
 
         return $loaded;
     }
 
-    private function getMappedTableName(ClassMetadata $metadata): ?string
+    private function loadAutoMappedColumns(
+        ClassMetadata $metadata,
+        string $tableName
+    ): bool {
+        $isClassAutoMapped = $this->isAutoMappingEnabledForClass($metadata, $this->classValidatorRegexp);
+
+        $loaded = false;
+        foreach ($metadata->getReflectionClass()->getProperties() as $property) {
+            $propertyName = $property->getName();
+            if ($property->isStatic()
+                || $this->isMappedByParentClass($property, $metadata)
+                || $this->isMarked($metadata, $propertyName)
+                || !$this->isPropertyAutoMapped($metadata, $propertyName, $isClassAutoMapped)
+            ) {
+                continue;
+            }
+
+            $column = $this->findAutoMappedColumn(
+                $metadata->getClassName(),
+                $tableName,
+                self::toColumnName($propertyName)
+            );
+            if ($column === null) {
+                continue;
+            }
+
+            $constraint = $this->constrainToColumn(
+                $this->getPropertyConstraints($metadata, $propertyName),
+                $column,
+                [Constraint::DEFAULT_GROUP]
+            );
+            if ($constraint !== null) {
+                $metadata->addPropertyConstraint($propertyName, $constraint);
+            }
+
+            $loaded = true;
+        }
+
+        return $loaded;
+    }
+
+    private function findTableName(ClassMetadata $metadata): ?string
     {
         foreach ($metadata->getConstraints() as $constraint) {
             if ($constraint instanceof SchemaTable) {
@@ -73,61 +151,75 @@ final class SchemaLoader implements LoaderInterface
             }
         }
 
+        return $this->findTableNameInAttributes($metadata->getReflectionClass());
+    }
+
+    /**
+     * Looks for {@see SchemaTable} on the class and its parents, whose metadata is merged only after the loaders run.
+     *
+     * @param \ReflectionClass<object> $class
+     */
+    private function findTableNameInAttributes(\ReflectionClass $class): ?string
+    {
+        do {
+            $attributes = $class->getAttributes(SchemaTable::class);
+            if ($attributes !== []) {
+                return $attributes[0]->newInstance()->name;
+            }
+        } while ($class = $class->getParentClass());
+
         return null;
     }
 
-    /**
-     * @return list<string>
-     */
-    private function getPropertyNames(
-        ClassMetadata $metadata,
-        bool $includeUnconstrained
-    ): array {
-        $propertyNames = $metadata->getConstrainedProperties();
-        if ($includeUnconstrained) {
-            foreach ($metadata->getReflectionClass()->getProperties() as $property) {
-                if (!$property->isStatic()) {
-                    $propertyNames[] = $property->getName();
-                }
+    private function isMappedByParentClass(
+        \ReflectionProperty $property,
+        ClassMetadata $metadata
+    ): bool {
+        $declaringClass = $property->getDeclaringClass();
+
+        return $declaringClass->getName() !== $metadata->getClassName()
+            && $this->findTableNameInAttributes($declaringClass) !== null;
+    }
+
+    private function findMarker(PropertyMetadataInterface $memberMetadata): ?SchemaColumn
+    {
+        foreach ($memberMetadata->getConstraints() as $constraint) {
+            if ($constraint instanceof SchemaColumn) {
+                return $constraint;
             }
         }
 
-        return array_values(array_unique($propertyNames));
+        return null;
+    }
+
+    private function isMarked(
+        ClassMetadata $metadata,
+        string $propertyName
+    ): bool {
+        foreach ($metadata->getPropertyMetadata($propertyName) as $memberMetadata) {
+            if ($this->findMarker($memberMetadata) !== null) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
-     * @return array{Column, array<string>|null}|null
+     * @return list<Constraint>
      */
-    private function resolveColumn(
+    private function getPropertyConstraints(
         ClassMetadata $metadata,
-        string $propertyName,
-        ?string $tableName,
-        bool $isClassAutoMapped
-    ): ?array {
-        $marker = $this->findPropertyConstraint($metadata, $propertyName, SchemaColumn::class);
-        if ($marker !== null) {
-            return [
-                $this->getColumn(
-                    $metadata->getClassName(),
-                    $propertyName,
-                    $marker->table ?? $tableName,
-                    $marker->column ?? self::toColumnName($propertyName)
-                ),
-                $marker->groups,
-            ];
+        string $propertyName
+    ): array {
+        $constraints = [];
+        foreach ($metadata->getPropertyMetadata($propertyName) as $memberMetadata) {
+            if ($memberMetadata instanceof PropertyMetadata) {
+                array_push($constraints, ...$memberMetadata->getConstraints());
+            }
         }
 
-        if ($tableName === null || !$this->isPropertyAutoMapped($metadata, $propertyName, $isClassAutoMapped)) {
-            return null;
-        }
-
-        $column = $this->findAutoMappedColumn(
-            $metadata->getClassName(),
-            $tableName,
-            self::toColumnName($propertyName)
-        );
-
-        return $column !== null ? [$column, null] : null;
+        return $constraints;
     }
 
     private function isPropertyAutoMapped(
@@ -198,97 +290,96 @@ final class SchemaLoader implements LoaderInterface
     }
 
     /**
-     * @param array<string>|null $groups
+     * Tightens the existing constraints to the column and returns the one to add for what they leave out.
+     *
+     * @param array<Constraint> $constraints
+     * @param array<string> $groups
      */
-    private function addColumnConstraints(
-        ClassMetadata $metadata,
-        string $propertyName,
+    private function constrainToColumn(
+        array $constraints,
         Column $column,
-        ?array $groups
-    ): bool {
+        array $groups
+    ): ?Constraint {
         $type = $column->getType();
         if ($type instanceof StringType) {
-            return $this->addLengthConstraint($metadata, $propertyName, $column->getLength(), $groups);
+            return $this->constrainLength($constraints, $column->getLength(), $groups);
         }
 
-        foreach (self::INTEGER_RANGES as $typeClass => $ranges) {
+        foreach (self::INTEGER_RANGES as $typeClass => [$min, $max]) {
             if ($type instanceof $typeClass) {
-                [$min, $max] = $ranges[$column->getUnsigned() ? 1 : 0];
-
-                return $this->addRangeConstraint($metadata, $propertyName, $min, $max, $groups);
+                return $this->constrainRange($constraints, $column->getUnsigned() ? 0 : $min, $max, $groups);
             }
         }
 
-        return false;
+        return null;
     }
 
     /**
-     * @param array<string>|null $groups
+     * @param array<Constraint> $constraints
+     * @param array<string> $groups
      */
-    private function addLengthConstraint(
-        ClassMetadata $metadata,
-        string $propertyName,
+    private function constrainLength(
+        array $constraints,
         ?int $length,
-        ?array $groups
-    ): bool {
+        array $groups
+    ): ?Length {
         if ($length === null || $length <= 0) {
-            return false;
+            return null;
         }
 
-        $existingConstraint = $this->findPropertyConstraint($metadata, $propertyName, Length::class);
+        $existingConstraint = $this->findConstraint($constraints, Length::class, $groups);
         if ($existingConstraint === null) {
-            $metadata->addPropertyConstraint($propertyName, new Length(max: $length, groups: $groups));
-
-            return true;
+            return new Length(max: $length, groups: $groups);
         }
 
-        if ($existingConstraint->max === null) {
-            $existingConstraint->max = $length;
+        $existingConstraint->max = min($existingConstraint->max ?? $length, $length);
 
-            return true;
-        }
-
-        return false;
+        return null;
     }
 
     /**
-     * @param array<string>|null $groups
+     * @param array<Constraint> $constraints
+     * @param array<string> $groups
      */
-    private function addRangeConstraint(
-        ClassMetadata $metadata,
-        string $propertyName,
+    private function constrainRange(
+        array $constraints,
         ?int $min,
         ?int $max,
-        ?array $groups
-    ): bool {
-        if (($min === null && $max === null)
-            || $this->findPropertyConstraint($metadata, $propertyName, Range::class) !== null
-        ) {
-            return false;
+        array $groups
+    ): ?Range {
+        $existingConstraint = $this->findConstraint($constraints, Range::class, $groups);
+        if ($min !== null && is_numeric($existingConstraint?->min)) {
+            $existingConstraint->min = max($existingConstraint->min, $min);
+            $min = null;
         }
 
-        $metadata->addPropertyConstraint($propertyName, new Range(min: $min, max: $max, groups: $groups));
+        if ($max !== null && is_numeric($existingConstraint?->max)) {
+            $existingConstraint->max = min($existingConstraint->max, $max);
+            $max = null;
+        }
 
-        return true;
+        return $min !== null || $max !== null ? new Range(min: $min, max: $max, groups: $groups) : null;
     }
 
     /**
-     * @template T of \Symfony\Component\Validator\Constraint
+     * Finds a constraint validated in all the given groups.
      *
+     * @template T of Constraint
+     *
+     * @param array<Constraint> $constraints
      * @param class-string<T> $constraintClass
+     * @param array<string> $groups
      *
      * @return T|null
      */
-    private function findPropertyConstraint(
-        ClassMetadata $metadata,
-        string $propertyName,
-        string $constraintClass
-    ): ?object {
-        foreach ($metadata->getPropertyMetadata($propertyName) as $propertyMetadata) {
-            foreach ($propertyMetadata->getConstraints() as $constraint) {
-                if ($constraint instanceof $constraintClass) {
-                    return $constraint;
-                }
+    private function findConstraint(
+        array $constraints,
+        string $constraintClass,
+        array $groups
+    ): ?Constraint {
+        foreach ($constraints as $constraint) {
+            if ($constraint instanceof $constraintClass && array_diff($groups, $constraint->groups ?? []) === []) {
+                return $constraint;
             }
         }
 

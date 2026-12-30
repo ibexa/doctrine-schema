@@ -30,6 +30,12 @@ final class ExplicitlyMappedItem
     public int $priority = 0;
 
     #[SchemaColumn(table: 'test_item')]
+    public int $rank = 0;
+
+    #[SchemaColumn(table: 'test_item')]
+    public int $quantity = 0;
+
+    #[SchemaColumn(table: 'test_item')]
     public int $position = 0;
 
     #[SchemaColumn(table: 'test_item')]

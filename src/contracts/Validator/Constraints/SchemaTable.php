@@ -14,6 +14,8 @@ use Symfony\Component\Validator\Constraint;
 
 /**
  * Maps a class to a schema table, whose columns are matched to properties when auto-mapping is enabled.
+ *
+ * @internal
  */
 #[Attribute(Attribute::TARGET_CLASS)]
 final class SchemaTable extends Constraint

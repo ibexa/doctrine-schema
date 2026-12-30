@@ -14,6 +14,8 @@ use Symfony\Component\Validator\Constraint;
 
 /**
  * Maps a property to a schema column, whose definition is turned into validation constraints.
+ *
+ * @internal
  */
 #[Attribute(Attribute::TARGET_PROPERTY | Attribute::TARGET_METHOD)]
 final class SchemaColumn extends Constraint
